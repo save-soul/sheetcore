@@ -346,9 +346,15 @@ names, _ := sheetcore.GetSheetList("wb.xlsx")
 idx, _ := sheetcore.GetSheetIndex("wb.xlsx", "Sheet1")
 // 是否存在
 exists, _ := sheetcore.SheetExists("wb.xlsx", "Sheet1")
-// 整表读取为二维数组（共享字符串解析、公式取结果，空单元格为 ""）
-rows, _ := sheetcore.GetSheetData("wb.xlsx", "Sheet1") // 等价于 GetRows
+// 整表读取为类型化二维数组（nil / string / bool / int / float64），
+// 是 SetSheetData 的读取端，与 Python 版 get_sheet_data 一致
+values, _ := sheetcore.GetSheetData("wb.xlsx", "Sheet1")
+// 若需要字符串矩阵（空单元格为 ""），使用 GetRows：
+rows, _ := sheetcore.GetRows("wb.xlsx", "Sheet1")
 ```
+
+> **破坏性变更**：`GetSheetData` 的返回值由 `[][]string` 改为 `[][]interface{}`（类型化值）。
+> 需要字符串矩阵时请改用 `GetRows`。
 
 ### 行列插入与删除
 

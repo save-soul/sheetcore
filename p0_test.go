@@ -95,10 +95,10 @@ func TestP0TypedRead(t *testing.T) {
 			t.Fatalf("%s 返回 %v(%T)，期望 %v(%T)", c.ref, v, v, c.want, c.want)
 		}
 	}
-	// 公式缓存值：写入端对公式结果统一以 t="str" 存储，故回读为字符串 "84"
+	// 公式缓存值：数值结果不写 t="str"，回读应为数值 84（而非字符串 "84"）
 	v, _ := ws.GetCellValue("A5")
-	if v != "84" {
-		t.Fatalf("A5 公式结果应为 \"84\"，得到 %v(%T)", v, v)
+	if n, ok := v.(int); !ok || n != 84 {
+		t.Fatalf("A5 公式数值结果应为 84(int)，得到 %v(%T)", v, v)
 	}
 	// Cell 便捷方法
 	if ws.Cell("A1").GetInt() != 42 {

@@ -484,7 +484,7 @@ func (s *WorkSheet) GetCellValue(ref string) (interface{}, error) {
 			return typedValue(v[1], t)
 		}
 		if f := regexp.MustCompile(`(?s)<f>(.*?)</f>`).FindStringSubmatch(inner); f != nil {
-			return "=" + f[1], nil
+			return "=" + unescapeXML(f[1]), nil
 		}
 		return nil, nil
 	}

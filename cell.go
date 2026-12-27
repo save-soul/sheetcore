@@ -222,7 +222,12 @@ func setCellInMap(fileMap map[string][]byte, file, cell string, ct CellType, val
 	case CellTypeBool:
 		tAttr = xmlFrag(` t="b"`)
 	case CellTypeFormula:
-		tAttr = xmlFrag(` t="str"`)
+		// 公式结果缓存类型由内容推断：文本结果才需要 t="str"，
+		// 数值/布尔/空结果不加 t（与 array_move.go 的数组公式路径一致）。
+		// 无条件写 t="str" 会把 <v>3</v> 标记为字符串缓存。
+		if isTextFormulaResult(result) {
+			tAttr = xmlFrag(` t="str"`)
+		}
 		// 公式文本不应包含前导 "="（OOXML <f> 内不含 "="，由应用程序补）；
 		// 去掉调用方可能误带的前导 "="，避免 Excel/openpyxl 解析为 "=="。
 		finalValue = strings.TrimPrefix(value, "=")
@@ -606,7 +611,7 @@ func readCellValue(fileMap map[string][]byte, ws, cell string) string {
 		if v := regexp.MustCompile(`(?s)<v>(.*?)</v>`).FindStringSubmatch(inner); v != nil {
 			return v[1]
 		}
-		return "=" + f[1]
+		return "=" + unescapeXML(f[1])
 	}
 
 	switch tAttr {

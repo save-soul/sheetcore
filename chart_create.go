@@ -61,9 +61,13 @@ type ChartSeries struct {
 	// NameRef 系列名所在单元格（如 "Sheet1!$B$1"），优先于 Name。
 	NameRef string
 	// Categories 分类轴引用（形如 "Sheet1!$A$2:$A$7"）
+	// 散点图/气泡图中作为 <c:xVal> 的数值轴引用。
 	Categories string
 	// Values 数值引用（形如 "Sheet1!$B$2:$B$7"）
+	// 散点图/气泡图中作为 <c:yVal> 的数值轴引用。
 	Values string
+	// BubbleSize 气泡大小引用（仅气泡图，形如 "Sheet1!$C$2:$C$7"）
+	BubbleSize string
 }
 
 // ChartOptions 是图表选项。
@@ -398,6 +402,12 @@ func buildChartXML(opts ChartOptions) string {
 	if opts.Type == ChartScatter || opts.Type == ChartBubble {
 		b.WriteString(`<c:varyColors val="0"/>`)
 	}
+	if opts.Type == ChartScatter {
+		b.WriteString(`<c:scatterStyle val="lineMarker"/>`)
+	}
+	if opts.Type == ChartBubble {
+		b.WriteString(`<c:bubbleScale val="100"/>`)
+	}
 
 	// 系列
 	for i, se := range opts.Series {
@@ -411,14 +421,31 @@ func buildChartXML(opts ChartOptions) string {
 		} else if se.Name != "" {
 			b.WriteString(`<c:tx><c:v>` + safeText(se.Name) + `</c:v></c:tx>`)
 		}
-		// 分类轴
-		if se.Categories != "" {
-			b.WriteString(`<c:cat><c:strRef><c:f>` + safeText(se.Categories) +
-				`</c:f></c:strRef></c:cat>`)
+		if opts.Type == ChartScatter || opts.Type == ChartBubble {
+			// 散点/气泡图的序列必须用 <c:xVal>/<c:yVal>（CT_NumDataSource），
+			// 而不是分类图的 <c:cat>/<c:val>；否则 Excel 判定图表无效。
+			if se.Categories != "" {
+				b.WriteString(`<c:xVal><c:numRef><c:f>` + safeText(se.Categories) +
+					`</c:f></c:numRef></c:xVal>`)
+			}
+			if se.Values != "" {
+				b.WriteString(`<c:yVal><c:numRef><c:f>` + safeText(se.Values) +
+					`</c:f></c:numRef></c:yVal>`)
+			}
+			if opts.Type == ChartBubble && se.BubbleSize != "" {
+				b.WriteString(`<c:bubbleSize><c:numRef><c:f>` + safeText(se.BubbleSize) +
+					`</c:f></c:numRef></c:bubbleSize>`)
+			}
+		} else {
+			// 分类轴
+			if se.Categories != "" {
+				b.WriteString(`<c:cat><c:strRef><c:f>` + safeText(se.Categories) +
+					`</c:f></c:strRef></c:cat>`)
+			}
+			// 数值轴
+			b.WriteString(`<c:val><c:numRef><c:f>` + safeText(se.Values) +
+				`</c:f></c:numRef></c:val>`)
 		}
-		// 数值轴
-		b.WriteString(`<c:val><c:numRef><c:f>` + safeText(se.Values) +
-			`</c:f></c:numRef></c:val>`)
 		b.WriteString(`</c:ser>`)
 	}
 	b.WriteString(`</c:` + string(opts.Type) + `>`)

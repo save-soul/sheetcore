@@ -438,20 +438,102 @@ func shiftMergeRefsCols(ws string, pivot, delta int) string {
 }
 
 // shiftColDefs 平移 <col min=".." max=".."> 的 min/max（>= pivot）。
+// shiftColDefs 平移 <col min max> 列定义，正确处理跨界区间。
+//
+// delta>0（在 pivot 前插入 delta 列）：hi<pivot 不动，lo>=pivot 整体右移，
+// 跨界定义（lo<pivot<=hi）需扩尾 hi+=delta。
+// delta<0（删除 [pivot, pivot-delta-1] 列）：与删除带相交的定义先切分、
+// 丢弃带内部分，右侧剩余段整体左移 -delta；早期版本把整个定义直接左移，
+// 会与低列定义重叠产生重复/非法的 <col>。
 func shiftColDefs(ws string, pivot, delta int) string {
-	re := regexp.MustCompile(`(<col\b[^>]*\bmin=")(\d+)("[^>]*\bmax=")(\d+)(")`)
-	return re.ReplaceAllStringFunc(ws, func(m string) string {
+	if delta == 0 {
+		return ws
+	}
+	delLo, delHi := 0, -1
+	if delta < 0 {
+		delLo, delHi = pivot, pivot-delta-1
+	}
+	re := regexp.MustCompile(`(?s)<col\b[^>]*\bmin="(\d+)"[^>]*\bmax="(\d+)"[^>]*?(?:/>|>(.*?)</col>)`)
+	return mergeAdjacentColDefs(re.ReplaceAllStringFunc(ws, func(m string) string {
 		sub := re.FindStringSubmatch(m)
-		min, _ := strconv.Atoi(sub[2])
-		max, _ := strconv.Atoi(sub[4])
-		if min >= pivot {
-			min += delta
-			max += delta
-			if min < 1 {
-				return "" // 越界移除
+		lo, _ := strconv.Atoi(sub[1])
+		hi, _ := strconv.Atoi(sub[2])
+		makeTag := func(a, b int) string {
+			t := strings.Replace(m, `min="`+sub[1]+`"`, `min="`+strconv.Itoa(a)+`"`, 1)
+			return strings.Replace(t, `max="`+sub[2]+`"`, `max="`+strconv.Itoa(b)+`"`, 1)
+		}
+		if delta > 0 {
+			if hi < pivot {
+				return m
+			}
+			if lo >= pivot {
+				lo += delta
+				hi += delta
+			} else {
+				hi += delta
+			}
+			if lo < 1 {
+				return ""
+			}
+			return makeTag(lo, hi)
+		}
+		var segs [][2]int
+		if lo < delLo {
+			segs = append(segs, [2]int{lo, min(hi, delLo-1)})
+		}
+		if hi > delHi {
+			right := max(lo, delHi+1)
+			segs = append(segs, [2]int{right + delta, hi + delta})
+		}
+		var b strings.Builder
+		for _, s := range segs {
+			if s[0] >= 1 && s[0] <= s[1] {
+				b.WriteString(makeTag(s[0], s[1]))
 			}
 		}
-		return sub[1] + strconv.Itoa(min) + sub[3] + strconv.Itoa(max) + sub[5]
+		return b.String()
+	}))
+}
+
+// mergeAdjacentColDefs 合并区间相邻且属性完全相同的 <col> 定义，
+// 避免跨界切分后在同一 <cols> 块内残留冗余碎片（与 Python 版行为一致）。
+func mergeAdjacentColDefs(ws string) string {
+	reCol := regexp.MustCompile(`(?s)<col\b[^>]*\bmin="(\d+)"[^>]*\bmax="(\d+)"[^>]*?(?:/>|>(.*?)</col>)`)
+	reCols := regexp.MustCompile(`(?s)<cols>(.*?)</cols>`)
+	reMin := regexp.MustCompile(`\s+min="\d+"`)
+	reMax := regexp.MustCompile(`\s+max="\d+"`)
+	setMax := func(tag, v string) string {
+		loc := reMax.FindStringIndex(tag)
+		if loc == nil {
+			return tag
+		}
+		return tag[:loc[0]] + ` max="` + v + `"` + tag[loc[1]:]
+	}
+	return reCols.ReplaceAllStringFunc(ws, func(block string) string {
+		inner := reCols.FindStringSubmatch(block)[1]
+		tags := reCol.FindAllString(inner, -1)
+		if len(tags) < 2 {
+			return block
+		}
+		norm := func(tag string) string { return reMin.ReplaceAllString(reMax.ReplaceAllString(tag, ""), "") }
+		pending := tags[0]
+		pendHi, _ := strconv.Atoi(reCol.FindStringSubmatch(tags[0])[2])
+		var out []string
+		for _, tag := range tags[1:] {
+			sub := reCol.FindStringSubmatch(tag)
+			lo, _ := strconv.Atoi(sub[1])
+			hi, _ := strconv.Atoi(sub[2])
+			if lo == pendHi+1 && norm(tag) == norm(pending) {
+				pending = setMax(pending, strconv.Itoa(hi))
+				pendHi = hi
+			} else {
+				out = append(out, pending)
+				pending, pendHi = tag, hi
+			}
+		}
+		out = append(out, pending)
+		head := strings.Index(block, inner)
+		return block[:head] + strings.Join(out, "") + block[head+len(inner):]
 	})
 }
 

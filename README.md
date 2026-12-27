@@ -393,9 +393,15 @@ names, _ := sheetcore.GetSheetList("wb.xlsx")
 idx, _ := sheetcore.GetSheetIndex("wb.xlsx", "Sheet1")
 // Whether it exists
 exists, _ := sheetcore.SheetExists("wb.xlsx", "Sheet1")
-// Whole sheet read as a 2D array (shared strings parsed, formulas take results, empty cells "")
-rows, _ := sheetcore.GetSheetData("wb.xlsx", "Sheet1") // equivalent to GetRows
+// Whole sheet read as typed 2D values (nil / string / bool / int / float64),
+// the read counterpart of SetSheetData and the Go equivalent of Python get_sheet_data
+values, _ := sheetcore.GetSheetData("wb.xlsx", "Sheet1")
+// String matrix instead (empty cells ""):
+rows, _ := sheetcore.GetRows("wb.xlsx", "Sheet1")
 ```
+
+> **Breaking change**: `GetSheetData` now returns `[][]interface{}` (typed values)
+> instead of `[][]string`. Use `GetRows` if you need the string matrix.
 
 ### Row/column insert & delete
 

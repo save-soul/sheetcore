@@ -167,12 +167,19 @@ func TestDiffReadFormulaResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, _ := v.(string)
-	if s == "" {
-		t.Fatalf("公式单元格读回为空: %#v", v)
+	// 读回应是公式文本或缓存结果之一，且不能是空。
+	// 数值缓存结果按内容推断类型，读回为数值；文本结果才读回字符串。
+	switch v.(type) {
+	case int, int64, float32, float64:
+		// 数值缓存：正确
+	case string:
+		if v.(string) == "" {
+			t.Fatalf("公式单元格读回为空: %#v", v)
+		}
+	default:
+		t.Fatalf("公式单元格读回类型异常: %#v (%T)", v, v)
 	}
-	// 读回应是公式文本或缓存结果之一，且不能是空
-	t.Logf("公式单元格读回 = %q", s)
+	t.Logf("公式单元格读回 = %#v (%T)", v, v)
 
 	// 无缓存结果的公式（result 传空）不应导致读回失败
 	must(t, SetCellFormula(p, "Sheet1", "B2", "SUM(A1:A2)*2", ""))

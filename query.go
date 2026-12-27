@@ -75,9 +75,29 @@ func GetRows(filename, sheetRef string) ([][]string, error) {
 	return extractRows(ws, fileMap), nil
 }
 
-// GetSheetData 等价于 GetRows，命名参考 excelize（返回 [][]string）。
-func GetSheetData(filename, sheetRef string) ([][]string, error) {
-	return GetRows(filename, sheetRef)
+// GetSheetData 以类型化二维数组返回整表数据，是 SetSheetData 的读取端，
+// 与 Python 版 get_sheet_data 语义一致：
+//   - 空单元格 → nil
+//   - 共享/内联字符串、公式字符串 → string
+//   - 布尔 t="b" → bool
+//   - 数值（含公式缓存值）→ int（整数外形）或 float64
+//   - 公式无缓存结果 → "=" 前缀的公式文本
+//
+// 若只需要字符串矩阵，请使用 GetRows。
+func GetSheetData(filename, sheetRef string) ([][]interface{}, error) {
+	fileMap, err := readZipToMap(filename)
+	if err != nil {
+		return nil, err
+	}
+	wb := &Workbook{}
+	if err := getXMLFromMap(fileMap, "xl/workbook.xml", wb); err != nil {
+		return nil, err
+	}
+	file, _, _, _, err := locateSheetInMap(fileMap, wb, sheetRef)
+	if err != nil {
+		return nil, err
+	}
+	return extractRowsTyped(string(fileMap[file]), fileMap), nil
 }
 
 // extractRows 从 worksheet XML 提取所有行的单元格值，转为二维 [][]string。
@@ -169,7 +189,7 @@ func cellDisplayValue(cellInner string, fileMap map[string][]byte) string {
 		}
 		// 退化：无 v 返回公式文本
 		if f := firstTag(cellInner, tagName("f")); f != "" {
-			return "=" + f
+			return "=" + unescapeXML(f)
 		}
 		return ""
 	default:
@@ -179,10 +199,124 @@ func cellDisplayValue(cellInner string, fileMap map[string][]byte) string {
 		}
 		// 有 <f> 但无缓存结果（如 <v /> 自闭合）：返回公式文本
 		if f := firstTag(cellInner, tagName("f")); f != "" {
-			return "=" + f
+			return "=" + unescapeXML(f)
 		}
 		return ""
 	}
+}
+
+// extractRowsTyped 与 extractRows 使用相同的行/列定位规则，但保留单元格原生类型。
+// 行按 r 属性升序，列按 A,B,C... 顺序，中间空列/空单元格以 nil 占位。
+func extractRowsTyped(ws string, fileMap map[string][]byte) [][]interface{} {
+	sdRe := regexp.MustCompile(`(?s)<sheetData\b[^>]*>(.*?)</sheetData>`)
+	sd := sdRe.FindStringSubmatch(ws)
+	if sd == nil {
+		return nil
+	}
+	rowRe := regexp.MustCompile(`(?s)<row\b[^>]*\br="(\d+)"[^>]*?(?:/>|>(.*?)</row>)`)
+	rowMatches := rowRe.FindAllStringSubmatch(sd[1], -1)
+	cRe := regexp.MustCompile(`(?s)<c\b[^>]*\br="([A-Z]+\d+)"[^>]*?(?:/>|>(.*?)</c>)`)
+
+	type rowData struct {
+		rowNum int
+		cells  map[int]interface{}
+	}
+	var rows []rowData
+	maxCol := 0
+	for _, rm := range rowMatches {
+		rowNum, _ := strconv.Atoi(rm[1])
+		cells := map[int]interface{}{}
+		for _, cm := range cRe.FindAllStringSubmatch(rm[2], -1) {
+			col, _, err := parseCellRef(cm[1])
+			if err != nil {
+				continue
+			}
+			cells[col] = cellTypedValue(cm[0], fileMap)
+			if col > maxCol {
+				maxCol = col
+			}
+		}
+		rows = append(rows, rowData{rowNum: rowNum, cells: cells})
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].rowNum < rows[j].rowNum })
+	out := make([][]interface{}, len(rows))
+	for i, r := range rows {
+		line := make([]interface{}, maxCol+1)
+		for c := 0; c <= maxCol; c++ {
+			line[c] = r.cells[c]
+		}
+		out[i] = line
+	}
+	return out
+}
+
+// cellTypedValue 从单个 <c> 元素提取原生 Go 值，规则与 WorkSheet.GetCellValue 一致。
+func cellTypedValue(cellXML string, fileMap map[string][]byte) interface{} {
+	t := attrOf(cellXML, "t")
+	v := firstTag(cellXML, tagName("v"))
+	f := firstTag(cellXML, tagName("f"))
+	if f != "" {
+		if v != "" {
+			if t == "s" {
+				if idx, err := strconv.Atoi(v); err == nil {
+					if s, ok := sharedStringTypedAt(fileMap, idx); ok {
+						return s
+					}
+				}
+				return nil
+			}
+			return parseTypedCellValue(v, t)
+		}
+		return "=" + unescapeXML(f)
+	}
+	switch t {
+	case "s":
+		if idx, err := strconv.Atoi(v); err == nil {
+			if s, ok := sharedStringTypedAt(fileMap, idx); ok {
+				return s
+			}
+		}
+		return nil
+	case "inlineStr":
+		if is := regexp.MustCompile(`(?s)<is\b[^>]*>(.*?)</is>`).FindStringSubmatch(cellXML); is != nil {
+			if ts := regexp.MustCompile(`(?s)<t\b[^>]*>(.*?)</t>`).FindStringSubmatch(is[1]); ts != nil {
+				return unescapeXML(ts[1])
+			}
+		}
+		return nil
+	}
+	if v == "" {
+		return nil
+	}
+	return parseTypedCellValue(v, t)
+}
+
+// parseTypedCellValue 按 t 属性把 <v> 文本解析为 bool / string / int / float64。
+func parseTypedCellValue(v, t string) interface{} {
+	switch t {
+	case "b":
+		return v == "1" || strings.EqualFold(v, "true")
+	case "s", "str", "inlineStr", "e":
+		return unescapeXML(v)
+	}
+	val, _ := typedValue(unescapeXML(v), t)
+	return val
+}
+
+// sharedStringTypedAt 读取 sharedStrings.xml 中第 idx 条；不存在返回 ("", false)。
+func sharedStringTypedAt(fileMap map[string][]byte, idx int) (string, bool) {
+	data, ok := fileMap["xl/sharedStrings.xml"]
+	if !ok {
+		return "", false
+	}
+	items := extractSharedStrings(string(data))
+	if idx < 0 || idx >= len(items) {
+		return "", false
+	}
+	return items[idx], true
 }
 
 // sharedStringAt 读取 sharedStrings.xml 中第 idx 条（不存在返回 ""）。
@@ -206,4 +340,27 @@ func firstTag(s string, tag xmlTagName) string {
 		return strings.TrimSpace(m[1])
 	}
 	return ""
+}
+
+// SetSheetData 以 A1 为左上角整块写入二维数据，是 GetSheetData 的写入端。
+// 区域形状由数据的最大列数与行数决定；空数据不做任何修改。
+func SetSheetData(filename, sheetRef string, values [][]interface{}) error {
+	if len(values) == 0 {
+		return nil
+	}
+	cols := 0
+	for _, row := range values {
+		if len(row) > cols {
+			cols = len(row)
+		}
+	}
+	if cols == 0 {
+		return nil
+	}
+	lastCol, err := ColumnNumberToName(cols)
+	if err != nil {
+		return err
+	}
+	ref := "A1:" + lastCol + strconv.Itoa(len(values))
+	return SetRange(filename, sheetRef, ref, values)
 }

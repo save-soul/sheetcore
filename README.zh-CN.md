@@ -15,7 +15,7 @@
 
 **工作表复制与合并**
 - 复制浮动图片（`xl/drawings/drawingN.xml`）
-- 复制 WPS「图片嵌入单元格」内联图片（`mc:AlternateContent` / `x14:picture`）
+- 复制 WPS「图片嵌入单元格」图片（`_xlfn.DISPIMG` / `xl/cellimages.xml`）
 - 复制图表、批注等通过关系引用的部件
 - 复制打印区域（`_xlnm.Print_Area`），自动重映射到新表序号与名称
 - 可配置媒体（图片）复制策略：共享 vs 独立
@@ -323,14 +323,19 @@ _ = sheetcore.AddPicture("wb.xlsx", "Sheet1", "photo.png", &sheetcore.PictureOpt
 })
 // 也可直接传图片字节：sheetcore.AddPictureFromBytes(..., data, opts)
 
-// WPS「图片嵌入单元格」式图片：随单元格移动与缩放（mc:AlternateContent / x14:picture）
+// WPS「图片嵌入单元格」式图片：随单元格移动与缩放（_xlfn.DISPIMG / xl/cellimages.xml）
 _ = sheetcore.AddCellPicture("wb.xlsx", "Sheet2", "B2", "photo.png")
 // 字节版：sheetcore.AddCellPictureFromBytes(..., data)
 ```
 
-> 浮动图片写入 `xl/drawings/` 与 `xl/media/`，并复用/新建 drawing 部件；WPS 内嵌图片写入
-> worksheet 的 `mc:AlternateContent` 块（含 `x14:picture` 与标准 drawingML 回退），同时补全
-> 所需命名空间（mc/x14/a/xdr/r），保证 Excel / WPS 均可识别。
+> 浮动图片写入 `xl/drawings/` 与 `xl/media/`，并复用/新建 drawing 部件；WPS 内嵌图片采用
+> WPS 原生 `_xlfn.DISPIMG("ID_...",1)` 公式 + `xl/cellimages.xml` 五部件链（`cellimages.xml.rels`、
+> `[Content_Types].xml` Override、`workbook.xml.rels` 私有关系、`xl/media/`），WPS 中可正常显示。
+>
+> **Excel 兼容性说明**：`DISPIMG` 是 WPS 私有函数，Microsoft Excel 不识别，打开后该单元格显示
+> `=@_xlfn.DISPIMG(...)` 或 `#NAME?`，图片不渲染（图片二进制仍保存在包内，不会丢失）。若需 Excel
+> 显示，请改用 `AddPicture`（浮动图片，Excel/WPS 均可见），或在 WPS 中把内嵌图片「切换为浮动图片」
+> 后再另存。`AddComment` 同时写入标准 VML（`xl/drawings/vmlDrawingN.vml`），批注在 Excel 与 WPS 中均可显示。
 
 ### 工作表查询与整表读取
 
@@ -863,7 +868,7 @@ go test -run TestDiff ./...        # 约 2.5 分钟
 
 **本库的优势方向**（openpyxl 做不到或很难做）：
 - `CopySheet` / `MergeWorkbook` 保留版式、图片、图表、批注、条件格式、打印设置
-- WPS 单元格内嵌图片（`x14:picture` + `mc:AlternateContent`）的保真搬运
+- WPS 单元格内嵌图片（`_xlfn.DISPIMG` + `xl/cellimages.xml`）的保真搬运
 - 默认**共享**媒体，`WithMedia(MediaIndependent)` 可选独立副本
 - 零依赖、单二进制、无 Python 运行时要求
 
@@ -975,7 +980,7 @@ rId）完成后一次性写回。`TestPartTransportSingleWritePoint` 守卫这�
 全部消失），且 `r:id` 会被改写成 `rId` 之外的其它前缀。
 
 因此本库**全程以字符串/正则编辑 XML 部件**，这也是保住 WPS 单元格内嵌图片
-（`mc:AlternateContent` + `x14:picture`）、命名空间与版式的前提。
+（`_xlfn.DISPIMG` + `xl/cellimages.xml`）、命名空间与版式的前提。
 
 ### 转义约定与护栏
 

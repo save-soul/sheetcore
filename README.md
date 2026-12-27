@@ -22,7 +22,7 @@ The output is a standards-compliant OOXML `.xlsx` that opens normally in Excel /
 **Worksheet copy & merge**
 
 - Copy floating pictures (`xl/drawings/drawingN.xml`)
-- Copy WPS "picture embedded in cell" inline pictures (`mc:AlternateContent` / `x14:picture`)
+- Copy WPS "picture embedded in cell" pictures (`_xlfn.DISPIMG` / `xl/cellimages.xml`)
 - Copy charts, comments, and other relationship-referenced parts
 - Copy print areas (`_xlnm.Print_Area`), auto-remapped to the new sheet index and name
 - Configurable media (picture) copy strategy: shared vs. independent
@@ -369,15 +369,20 @@ _ = sheetcore.AddPicture("wb.xlsx", "Sheet1", "photo.png", &sheetcore.PictureOpt
 })
 // Byte variant is also available: sheetcore.AddPictureFromBytes(..., data, opts)
 
-// WPS "picture embedded in cell": moves and scales with the cell (mc:AlternateContent / x14:picture)
+// WPS "picture embedded in cell": moves and scales with the cell (_xlfn.DISPIMG / xl/cellimages.xml)
 _ = sheetcore.AddCellPicture("wb.xlsx", "Sheet2", "B2", "photo.png")
 // Byte variant: sheetcore.AddCellPictureFromBytes(..., data)
 ```
 
 > Floating pictures are written to `xl/drawings/` and `xl/media/` and reuse/create drawing
-> parts; WPS in-cell pictures are written to the worksheet's `mc:AlternateContent` block
-> (with `x14:picture` and a standard drawingML fallback), and the required namespaces
-> (mc/x14/a/xdr/r) are completed so both Excel / WPS can recognize them.
+> parts. WPS in-cell pictures use the native `_xlfn.DISPIMG("ID_...",1)` formula plus the
+> `xl/cellimages.xml` five-part chain (`cellimages.xml.rels`, `[Content_Types].xml` Override,
+> `workbook.xml.rels` private relationship, `xl/media/`), so WPS renders them inside the cell.
+> **Excel note**: `DISPIMG` is WPS-specific; Microsoft Excel shows `=@_xlfn.DISPIMG(...)` or
+> `#NAME?` instead of the image (image bytes remain in the package). Use `AddPicture` for
+> floating images visible in both Excel and WPS, or switch to floating pictures in WPS first.
+> Comments written by `AddComment` include standard VML (`xl/drawings/vmlDrawingN.vml`),
+> so they display in both Excel and WPS.
 
 ### Worksheet query & whole-sheet read
 
@@ -1163,7 +1168,7 @@ declared in the struct is dropped entirely (`definedNames` / `bookViews` / `calc
 disappear) and `r:id` gets rewritten to a different prefix.
 
 Hence this library edits XML parts **as strings/regex** — that is what preserves WPS
-inline pictures (`mc:AlternateContent` + `x14:picture`), namespaces and layout.
+inline pictures (`_xlfn.DISPIMG` + `xl/cellimages.xml`), namespaces and layout.
 
 ### Escaping convention and guards
 

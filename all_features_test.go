@@ -272,22 +272,36 @@ func TestAllFeatures(t *testing.T) {
 		if n := countPrefix(fm, "xl/media/"); n < 2 {
 			t.Errorf("media 文件应 >=2，实际 %d", n)
 		}
-		// worksheet rels 应同时含 drawing 与 image 两类关系
+		// 浮动图片走 worksheet drawing 关系；单元格内嵌图片走工作簿级 cellimages 五部件链
 		sr := loadRels(fm, "xl/worksheets/_rels/sheet1.xml.rels")
 		if sr == nil {
 			t.Fatalf("sheet1.xml.rels 缺失")
 		}
-		hasDrawing, hasImage := false, false
+		hasDrawing := false
 		for _, rel := range sr.Relationship {
 			if strings.Contains(rel.Type, "/drawing") {
 				hasDrawing = true
 			}
-			if strings.Contains(rel.Type, "/image") {
-				hasImage = true
+		}
+		if !hasDrawing {
+			t.Errorf("sheet1 rels 应含 drawing 关系")
+		}
+		mustHas(t, fm, cellImagesPart)
+		mustHas(t, fm, cellImagesRels)
+		if !strings.Contains(string(fm["xl/worksheets/sheet1.xml"]), "_xlfn.DISPIMG") {
+			t.Errorf("B2 应写入 _xlfn.DISPIMG 公式")
+		}
+		wbRels := loadRels(fm, "xl/_rels/workbook.xml.rels")
+		hasCellImageRel := false
+		if wbRels != nil {
+			for _, rel := range wbRels.Relationship {
+				if rel.Type == nsCellImageRel {
+					hasCellImageRel = true
+				}
 			}
 		}
-		if !hasDrawing || !hasImage {
-			t.Errorf("sheet1 rels 应同时含 drawing 与 image，实际 drawing=%v image=%v", hasDrawing, hasImage)
+		if !hasCellImageRel {
+			t.Errorf("workbook.xml.rels 应含 cellImage 私有关系")
 		}
 	})
 
@@ -413,6 +427,12 @@ func TestAllFeatures(t *testing.T) {
 		}
 		if n := countPrefix(fm, "xl/comments/"); n < 1 {
 			t.Errorf("应生成 xl/comments/ 部件，实际 %d", n)
+		}
+		if n := countPrefix(fm, "xl/drawings/vmlDrawing"); n < 1 {
+			t.Errorf("应生成 VML 批注部件，实际 %d", n)
+		}
+		if !strings.Contains(string(fm["xl/worksheets/sheet1.xml"]), "<legacyDrawing") {
+			t.Errorf("sheet1.xml 应含 <legacyDrawing> 引用")
 		}
 	})
 

@@ -236,6 +236,8 @@ func mergeOneSheet(dstMap map[string][]byte, dstWB *Workbook, dstWBrels *Relatio
 		return nil, err
 	}
 	dstMap[newSheetFile] = []byte(rewritten)
+	// 6b. WPS DISPIMG 内嵌图片引用工作簿级 cellimages.xml，须按表迁移条目与媒体
+	copyCellImagesForSheet(srcMap, dstMap, rewritten, MediaShared)
 
 	// 7. 决定目标工作表名（避让同名）
 	finalName := o.Rename
@@ -274,14 +276,16 @@ func mergeOneSheet(dstMap map[string][]byte, dstWB *Workbook, dstWBrels *Relatio
 		if strings.HasPrefix(name, "xl/drawings/") && strings.HasSuffix(name, ".xml") {
 			ctData = insertOverrideInContentTypes(ctData, "/"+name,
 				"application/vnd.openxmlformats-officedocument.drawing+xml")
+		} else if strings.HasPrefix(name, "xl/drawings/") && strings.HasSuffix(name, ".vml") {
+			ctData = insertOverrideInContentTypes(ctData, "/"+name, ctVMLDrawing)
 		} else if strings.HasPrefix(name, "xl/charts/") && strings.HasSuffix(name, ".xml") {
 			ctData = insertOverrideInContentTypes(ctData, "/"+name,
 				"application/vnd.openxmlformats-officedocument.chart+xml")
 		} else if strings.HasPrefix(name, "xl/comments/") && strings.HasSuffix(name, ".xml") {
-			ctData = insertOverrideInContentTypes(ctData, "/"+name,
-				"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml")
+			ctData = insertOverrideInContentTypes(ctData, "/"+name, ctComments)
 		}
 	}
+	ctData = insertOverrideInContentTypes(ctData, "/"+cellImagesPart, ctCellImages)
 	dstMap["[Content_Types].xml"] = ctData
 
 	return pas, nil
@@ -640,12 +644,9 @@ func copySheetPartsToTarget(srcMap, dstMap map[string][]byte,
 		})
 	}
 
-	// 处理工作表内联 r:embed（WPS 单元格内嵌图片等）：复用上面已生成的 ridMap
-	// （内联引用对应的关系 ID 也在 srcRels 中），统一重写。
-	for oldID, newID := range ridMap {
-		newWS = rewriteRIdRef(newWS, oldID, newID)
-		newWS = rewriteInlineEmbed(newWS, oldID, newID)
-	}
+	// 处理工作表内联 r:embed / r:id（WPS 单元格内嵌图片、批注、legacyDrawing 等）：
+	// 复用上面已生成的 ridMap，单次扫描统一重写，避免链式覆盖。
+	newWS = rewriteAllRIdRefs(newWS, ridMap)
 
 	// 内联图片命名空间补全
 	if strings.Contains(newWS, "x14:picture") || strings.Contains(newWS, "AlternateContent") {

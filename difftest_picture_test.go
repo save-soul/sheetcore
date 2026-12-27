@@ -2,8 +2,8 @@ package sheetcore
 
 // 图片与绘图部件的差分验证。
 //
-// 库的核心卖点之一是"保住 WPS 单元格内嵌图片"（WPS 用 mc:AlternateContent +
-// x14:picture 内联嵌图，而非传统的 drawing 锚点）。这类结构最容易被复制/合并
+// 库的核心卖点之一是"保住 WPS 单元格内嵌图片"（WPS 用 _xlfn.DISPIMG +
+// xl/cellimages.xml 五部件链，而非传统的 drawing 锚点）。这类结构最容易被复制/合并
 // 路径破坏，而普通语义快照**看不到**它 —— 必须直接查 zip 部件表与关系。
 //
 // 本文件覆盖：
@@ -46,13 +46,16 @@ func TestDiffCellPicture_WPSInline(t *testing.T) {
 	must(t, SetCellStr(p, "Src", "A1", "带图单元格"))
 	must(t, AddCellPictureFromBytes(p, "Src", "A1", tinyPNG()))
 
-	// 结构前置校验：必须真的有 x14 内嵌结构，否则下面的复制无从验证
+	// 结构前置校验：必须真的有 DISPIMG 五部件链，否则下面的复制无从验证
 	data := readPartStr(t, p, "xl/worksheets/sheet1.xml")
-	if !strings.Contains(data, "x14:picture") {
-		t.Fatalf("AddCellPicture 未产生 x14:picture 内嵌结构，实际 sheet1.xml 片段: %s",
-			snippetAround(data, "drawing", 200))
+	if !strings.Contains(data, "_xlfn.DISPIMG") {
+		t.Fatalf("AddCellPicture 未产生 DISPIMG 公式，实际 sheet1.xml 片段: %s",
+			snippetAround(data, "sheetData", 200))
 	}
-	// 关键：mc:Ignorable 引用的前缀必须真实存在（MCE 降级机制依赖它）
+	ci := readPartStr(t, p, cellImagesPart)
+	if !strings.Contains(ci, "<etc:cellImage") {
+		t.Fatalf("缺少 %s 条目", cellImagesPart)
+	}
 	assertIgnorablePrefixesExist(t, data, "xl/worksheets/sheet1.xml")
 
 	g, err := Open(p)
@@ -66,11 +69,11 @@ func TestDiffCellPicture_WPSInline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 副本的 sheet XML 也应有 x14:picture，且 Ignorable 前缀完好
+	// 副本的 sheet XML 也应有 DISPIMG，且 Ignorable 前缀完好
 	cpFile := findSheetFileFor(t, p, "副本")
 	cpData := readPartStr(t, p, cpFile)
-	if !strings.Contains(cpData, "x14:picture") {
-		t.Errorf("副本丢失 WPS 内嵌图片（x14:picture）\n副本 sheet: %s", cpFile)
+	if !strings.Contains(cpData, "_xlfn.DISPIMG") {
+		t.Errorf("副本丢失 WPS 内嵌图片（DISPIMG）\n副本 sheet: %s", cpFile)
 	}
 	assertIgnorablePrefixesExist(t, cpData, cpFile)
 
@@ -122,18 +125,21 @@ func TestDiffPicture_FloatMerge(t *testing.T) {
 	if n := countParts(t, base, "xl/worksheets/sheet"); n < 3 {
 		t.Errorf("应有 ≥3 个工作表部件，实际 %d", n)
 	}
-	// 每个源表搬进来的 sheet 都应带 x14:picture
+	// 每个源表搬进来的 sheet 都应带 DISPIMG，且 cellimages.xml 含 2 条图
 	pics := 0
 	for _, name := range partNames(t, base) {
 		if !strings.HasPrefix(name, "xl/worksheets/sheet") || !strings.HasSuffix(name, ".xml") {
 			continue
 		}
-		if strings.Contains(readPartStr(t, base, name), "x14:picture") {
+		if strings.Contains(readPartStr(t, base, name), "_xlfn.DISPIMG") {
 			pics++
 		}
 	}
 	if pics != 2 {
 		t.Errorf("带 WPS 内嵌图片的工作表数 = %d，期望 2（两张源表的图都应搬过来）", pics)
+	}
+	if got := strings.Count(readPartStr(t, base, cellImagesPart), "<etc:cellImage>"); got != 2 {
+		t.Errorf("cellimages.xml 条目数 = %d，期望 2", got)
 	}
 	// 结构合法性
 	for _, name := range partNames(t, base) {
@@ -172,13 +178,21 @@ func TestDiffPicture_MediaStrategy(t *testing.T) {
 	if n := countParts(t, shared, "xl/media/"); n != 1 {
 		t.Errorf("共享模式 media 部件数 = %d，期望 1（共享即不复制二进制）", n)
 	}
-	// WPS 单元格内嵌图片**不走独立 drawing 部件**（结构内联在 sheet XML 里），
-	// 故这里断言"两个表各自都有 x14:picture"，而不是数 drawing 部件。
+	// WPS 单元格内嵌图片**不走独立 drawing 部件**（使用工作簿级 cellimages.xml），
+	// 故这里断言"两个表各自都有 DISPIMG 公式，且共享同一图片 ID"。
+	sharedIDs := map[string]bool{}
 	for _, sheet := range []string{"Src", "副本"} {
 		f := findSheetFileFor(t, shared, sheet)
-		if !strings.Contains(readPartStr(t, shared, f), "x14:picture") {
-			t.Errorf("%s 缺少 WPS 内嵌图片结构（x14:picture）", sheet)
+		ws := readPartStr(t, shared, f)
+		if !strings.Contains(ws, "_xlfn.DISPIMG") {
+			t.Errorf("%s 缺少 WPS 内嵌图片结构（DISPIMG）", sheet)
 		}
+		for _, id := range dispimgIDsInSheet(ws) {
+			sharedIDs[id] = true
+		}
+	}
+	if len(sharedIDs) != 1 {
+		t.Errorf("共享模式应复用同一个 DISPIMG ID，实际 %v", sharedIDs)
 	}
 
 	// --- 独立模式 ---
@@ -200,6 +214,14 @@ func TestDiffPicture_MediaStrategy(t *testing.T) {
 	}
 	if n := countParts(t, indep, "xl/media/"); n < 2 {
 		t.Errorf("独立模式 media 部件数 = %d，期望 ≥2（应复制出独立副本）", n)
+	}
+	srcIDs := dispimgIDsInSheet(readPartStr(t, indep, findSheetFileFor(t, indep, "Src")))
+	cpIDs := dispimgIDsInSheet(readPartStr(t, indep, findSheetFileFor(t, indep, "副本")))
+	if len(srcIDs) != 1 || len(cpIDs) != 1 || srcIDs[0] == cpIDs[0] {
+		t.Errorf("独立模式应分配独立 DISPIMG ID，实际 Src=%v 副本=%v", srcIDs, cpIDs)
+	}
+	if got := strings.Count(readPartStr(t, indep, cellImagesPart), "<etc:cellImage>"); got != 2 {
+		t.Errorf("独立模式 cellimages.xml 条目数 = %d，期望 2", got)
 	}
 }
 

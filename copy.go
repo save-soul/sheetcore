@@ -134,6 +134,12 @@ func copySheetInMap(fileMap map[string][]byte, sheetRef, newName string, opts ..
 	if err != nil {
 		return "", err
 	}
+	// WPS DISPIMG 内嵌图片是工作簿级共享资源；MediaIndependent 时须为副本
+	// 建立独立的 cellimages 条目与媒体副本，并改写副本中的 DISPIMG ID。
+	if o.Media == MediaIndependent {
+		copiedWS := duplicateCellImagesInBook(fileMap, string(fileMap[newSheetFile]))
+		fileMap[newSheetFile] = []byte(copiedWS)
+	}
 
 	// 生成新 ID
 	newSheetID := getMaxSheetID(wb) + 1
@@ -188,12 +194,15 @@ func copySheetInMap(fileMap map[string][]byte, sheetRef, newName string, opts ..
 	for name := range fileMap {
 		if strings.HasPrefix(name, "xl/drawings/") && strings.HasSuffix(name, ".xml") {
 			ctData = insertOverrideInContentTypes(ctData, "/"+name, "application/vnd.openxmlformats-officedocument.drawing+xml")
+		} else if strings.HasPrefix(name, "xl/drawings/") && strings.HasSuffix(name, ".vml") {
+			ctData = insertOverrideInContentTypes(ctData, "/"+name, ctVMLDrawing)
 		} else if strings.HasPrefix(name, "xl/charts/") && strings.HasSuffix(name, ".xml") {
 			ctData = insertOverrideInContentTypes(ctData, "/"+name, "application/vnd.openxmlformats-officedocument.chart+xml")
 		} else if strings.HasPrefix(name, "xl/comments/") && strings.HasSuffix(name, ".xml") {
-			ctData = insertOverrideInContentTypes(ctData, "/"+name, "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml")
+			ctData = insertOverrideInContentTypes(ctData, "/"+name, ctComments)
 		}
 	}
+	ctData = insertOverrideInContentTypes(ctData, "/"+cellImagesPart, ctCellImages)
 	fileMap["[Content_Types].xml"] = ctData
 
 	// 复制源工作表的打印区域（_xlnm.Print_Area）。
@@ -345,6 +354,8 @@ func copySheetAcrossMaps(srcMap, dstMap map[string][]byte, sheetRef, newName str
 		return "", err
 	}
 	dstMap[newSheetFile] = []byte(rewritten)
+	// 5b. WPS DISPIMG 内嵌图片引用工作簿级 cellimages.xml，须按表迁移条目与媒体
+	copyCellImagesForSheet(srcMap, dstMap, rewritten, o.Media)
 
 	// 6. 表名：与同工作簿内 CopySheet 保持一致 —— newName 非空则直接用，
 	// 否则「源表名 + Suffix」；若与既有表重名，再补数字序号避让。
@@ -396,12 +407,15 @@ func copySheetAcrossMaps(srcMap, dstMap map[string][]byte, sheetRef, newName str
 		switch {
 		case strings.HasPrefix(name, "xl/drawings/") && strings.HasSuffix(name, ".xml"):
 			ctData = insertOverrideInContentTypes(ctData, "/"+name, "application/vnd.openxmlformats-officedocument.drawing+xml")
+		case strings.HasPrefix(name, "xl/drawings/") && strings.HasSuffix(name, ".vml"):
+			ctData = insertOverrideInContentTypes(ctData, "/"+name, ctVMLDrawing)
 		case strings.HasPrefix(name, "xl/charts/") && strings.HasSuffix(name, ".xml"):
 			ctData = insertOverrideInContentTypes(ctData, "/"+name, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml")
 		case strings.HasPrefix(name, "xl/comments/") && strings.HasSuffix(name, ".xml"):
-			ctData = insertOverrideInContentTypes(ctData, "/"+name, "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml")
+			ctData = insertOverrideInContentTypes(ctData, "/"+name, ctComments)
 		}
 	}
+	ctData = insertOverrideInContentTypes(ctData, "/"+cellImagesPart, ctCellImages)
 	dstMap["[Content_Types].xml"] = ctData
 
 	return finalName, nil
@@ -789,6 +803,23 @@ func rewriteRIdRef(wsXML, oldRId, newRId string) string {
 	return strings.ReplaceAll(wsXML, `r:id="`+oldRId+`"`, `r:id="`+newRId+`"`)
 }
 
+// reWorksheetRelAttr 匹配 worksheet 中所有通过关系 ID 引用部件的属性。
+var reWorksheetRelAttr = regexp.MustCompile(`\b(r:id|r:embed|r:link)="([^"]+)"`)
+
+// rewriteAllRIdRefs 单次扫描完成全部 rId 重映射。
+// 不能对 ridMap 逐条做 ReplaceAll：源/目标 rId 编号空间重叠时，
+// 前一轮写入的新 rId 会被后一轮当作旧 rId 再次替换（链式覆盖），
+// 导致 <tablePart>/<drawing>/<comments>/<legacyDrawing> 指向错误部件。
+func rewriteAllRIdRefs(wsXML string, ridMap map[string]string) string {
+	return reWorksheetRelAttr.ReplaceAllStringFunc(wsXML, func(m string) string {
+		sub := reWorksheetRelAttr.FindStringSubmatch(m)
+		if newID, ok := ridMap[sub[2]]; ok {
+			return sub[1] + `="` + newID + `"`
+		}
+		return m
+	})
+}
+
 // relationshipsNSURI 是 OOXML 关系（r: 前缀）绑定的命名空间 URI。
 // 集中定义，避免在多处硬编码字符串 —— 拼错一个字符就是unbound prefix 级损坏。
 const relationshipsNSURI = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -959,6 +990,10 @@ func copyWorksheetWithRelationships(fileMap map[string][]byte, srcSheetFile stri
 			relsByID[r.ID] = r
 		}
 		for _, embID := range extractInlineEmbedIDs(srcWS) {
+			if _, mapped := ridMap[embID]; mapped {
+				// rels 循环已为该 rId 分配映射并处理媒体策略，避免重复建关系
+				continue
+			}
 			srcRel, ok := relsByID[embID]
 			if !ok {
 				continue
@@ -979,13 +1014,9 @@ func copyWorksheetWithRelationships(fileMap map[string][]byte, srcSheetFile stri
 		}
 	}
 
-	// 2c. 将工作表中所有随关系重映射而改变的 r:id 引用（浮动图片、超链接等）改写为新 rId，
-	// 避免复制后 rId 悬空导致图片/链接丢失。
-	for oldID, newID := range ridMap {
-		if oldID != newID {
-			newWS = rewriteRIdRef(newWS, oldID, newID)
-		}
-	}
+	// 2c. 将工作表中所有随关系重映射而改变的 rId 引用（浮动图片、批注、
+	// legacyDrawing、表格、超链接等）一次性改写，避免链式覆盖。
+	newWS = rewriteAllRIdRefs(newWS, ridMap)
 
 	// 2d. 若工作表含内联图片块，确保所需命名空间前缀（x14/mc/a/xdr）已在工作表根元素声明，
 	// 否则 Excel/WPS 打开会报 "unbound prefix"。

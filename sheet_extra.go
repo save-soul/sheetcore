@@ -698,77 +698,9 @@ func nextTableContentID(fm map[string][]byte) int {
 // ---------- 批注 ----------
 
 // AddComment 在 cell 单元格添加批注 text（author 为作者，空则用 "Author"）。
+// 同步维护 xl/comments 与 xl/drawings/vmlDrawing（含 legacyDrawing），保证 WPS 可见批注内容。
 func (s *WorkSheet) AddComment(cell, text, author string) error {
-	ws := string(s.ws())
-	fm := s.fm()
-	if author == "" {
-		author = "Author"
-	}
-	// 定位/创建 comments 部件
-	commentsFile, rid, err := ensureCommentsPart(fm, s.file)
-	if err != nil {
-		return err
-	}
-	cxml := string(fm[commentsFile])
-	// 解析 authors / commentList
-	var authors []string
-	authorRe := regexp.MustCompile(`(?s)<authors>(.*?)</authors>`)
-	if m := authorRe.FindStringSubmatch(cxml); m != nil {
-		for _, a := range regexp.MustCompile(`<author>(.*?)</author>`).FindAllStringSubmatch(m[1], -1) {
-			authors = append(authors, unescapeXML(a[1]))
-		}
-	}
-	authorId := -1
-	for i, a := range authors {
-		if a == author {
-			authorId = i
-			break
-		}
-	}
-	if authorId == -1 {
-		authorId = len(authors)
-		authors = append(authors, author)
-	}
-	// 删除该 cell 已有批注
-	cxml = regexp.MustCompile(`(?s)<comment\b[^>]*\bref="`+regexp.QuoteMeta(cell)+`"[^>]*>.*?</comment>`).ReplaceAllString(cxml, "")
-	// 重建 authors
-	var ab strings.Builder
-	ab.WriteString("<authors>")
-	for _, a := range authors {
-		ab.WriteString(`<author>` + safeText(a) + `</author>`)
-	}
-	ab.WriteString("</authors>")
-	if strings.Contains(cxml, "<authors>") {
-		cxml = authorRe.ReplaceAllString(cxml, ab.String())
-	} else {
-		cxml = regexp.MustCompile(`(?s)<commentList>`).ReplaceAllStringFunc(cxml, func(m string) string {
-			return ab.String() + m
-		})
-		if !strings.Contains(cxml, "<commentList>") {
-			cxml = strings.Replace(cxml, "</comments>", "<commentList></commentList></comments>", 1)
-		}
-	}
-	// 追加 comment
-	// cell 规范化并校验：非法坐标直接拒绝
-	cref := newCellRef(cell)
-	if cref == "" {
-		return fmt.Errorf("无效的单元格引用: %q", cell)
-	}
-	comment := frag(`<comment ref="` + string(cref) + `" authorId="` + strconv.Itoa(authorId) + `"><text><t xml:space="preserve">` +
-		safeText(text) + `</t></text></comment>`)
-	if strings.Contains(cxml, "<commentList>") {
-		cxml = regexp.MustCompile(`(?s)(<commentList>)`).ReplaceAllString(cxml, `$1`+string(comment))
-	} else {
-		cxml = strings.Replace(cxml, "</comments>", "<commentList>"+string(comment)+"</commentList></comments>", 1)
-	}
-	fm[commentsFile] = []byte(cxml)
-	// worksheet 加 <comments r:id>
-	ws = ensureWorksheetNamespaces(ws)
-	if !strings.Contains(ws, "<comments") {
-		ws = insertAfterSheetData(ws, frag(`<comments r:id="`+rid+`"/>`))
-	}
-	s.setWS(ws)
-	return nil
+	return addCommentWithVML(s, cell, text, author)
 }
 
 // GetComment 读取 cell 单元格的批注文本（无则返回空）。
@@ -788,37 +720,6 @@ func (s *WorkSheet) GetComment(cell string) string {
 		return ""
 	}
 	return unescapeXML(t[1])
-}
-
-func ensureCommentsPart(fm map[string][]byte, sheetFile string) (file string, rid string, err error) {
-	if f, r, e := locateCommentsPart(fm, sheetFile); e == nil {
-		return f, r, nil
-	}
-	// 新建 xl/comments/commentsN.xml（与 rel Target "../comments/..." 对应）
-	num := nextFreeNumber(fm, "xl/comments/comments", ".xml")
-	commentsFile := fmt.Sprintf("xl/comments/comments%d.xml", num)
-	if _, ok := fm["xl/comments"]; !ok {
-		// 目录无需显式创建（zip 按完整路径存），但确保 Content_Types 对目录无要求
-	}
-	fm[commentsFile] = []byte(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
-		`<authors><author>Author</author></authors><commentList></commentList></comments>`)
-	fm["[Content_Types].xml"] = insertOverrideInContentTypes(fm["[Content_Types].xml"], "/"+commentsFile,
-		"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml")
-	// worksheet rels
-	sheetRelsFile := "xl/worksheets/_rels/" + path.Base(sheetFile) + ".rels"
-	rels := loadRels(fm, sheetRelsFile)
-	if rels == nil {
-		rels = &Relationships{XMLName: xmlNameRelationships()}
-	}
-	rid = fmt.Sprintf("rId%d", getMaxRId(rels)+1)
-	rels.Relationship = append(rels.Relationship, Relationship{
-		ID:     rid,
-		Type:   "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments",
-		Target: "../comments/" + path.Base(commentsFile),
-	})
-	fm[sheetRelsFile] = serializeRelationships(rels)
-	return commentsFile, rid, nil
 }
 
 func locateCommentsPart(fm map[string][]byte, sheetFile string) (file string, rid string, err error) {

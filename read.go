@@ -343,15 +343,56 @@ func GetComments(filename, sheetRef string) ([]Comment, error) {
 
 // ---------- 图片 ----------
 
-// readPictures 读取 sheet 中所有图片。支持两种存储形态：
-//  1. 单元格内嵌图片（x14:blip / xdr:blip 直接位于 worksheet XML，rId 对应该 sheet 自身 rels 的 image 关系）；
-//  2. 浮动图片（位于 drawing 文件，rId 对应 drawing rels）。
+// readPictures 读取 sheet 中所有图片。支持三种存储形态：
+//  1. WPS 单元格内嵌图片（DISPIMG 公式 → xl/cellimages.xml → cellimages.xml.rels → media）；
+//  2. 旧版单元格内嵌图片（x14:blip / xdr:blip 直接位于 worksheet XML，rId 对应 sheet 自身 rels）；
+//  3. 浮动图片（位于 drawing 文件，rId 对应 drawing rels）。
 func readPictures(fileMap map[string][]byte, sheetFile string) []PictureInfo {
 	rels := readRelsMap(fileMap, sheetRelsPath(sheetFile))
 	var out []PictureInfo
+	seen := map[string]bool{}
+	add := func(info PictureInfo) {
+		key := info.CellRef + "|" + info.FileInZip
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, info)
+	}
 
-	// 形态 1：单元格内嵌图片
+	// 形态 1：WPS DISPIMG 单元格内嵌图片
 	ws := string(fileMap[sheetFile])
+	if ciXML := string(fileMap[cellImagesPart]); ciXML != "" {
+		idToEntry := map[string]cellImageEntry{}
+		for _, e := range parseCellImageEntries(ciXML) {
+			idToEntry[e.ID] = e
+		}
+		ciRels := readRelsMap(fileMap, cellImagesRels)
+		for _, m := range reDispImgCell.FindAllStringSubmatch(ws, -1) {
+			cell, imgID := m[1], m[2]
+			e, ok := idToEntry[imgID]
+			if !ok {
+				continue
+			}
+			rel, ok := ciRels[e.RID]
+			if !ok {
+				continue
+			}
+			media := resolveRel(cellImagesRels, rel.Target)
+			if _, ok := fileMap[media]; !ok {
+				continue
+			}
+			add(PictureInfo{
+				CellRef:   cell,
+				FileInZip: media,
+				Name:      media[strings.LastIndex(media, "/")+1:],
+				WidthPx:   e.Width / EMUPerPixel,
+				HeightPx:  e.Height / EMUPerPixel,
+			})
+		}
+	}
+
+	// 形态 2：旧版单元格内嵌图片（x14:blip / xdr:blip）
 	blipRe := regexp.MustCompile(`(?s)<(?:x14|xdr):blip\b[^>]*?\br:embed="([^"]+)"[^>]*/?>`)
 	for _, m := range blipRe.FindAllStringSubmatch(ws, -1) {
 		rid := m[1]
@@ -361,13 +402,10 @@ func readPictures(fileMap map[string][]byte, sheetFile string) []PictureInfo {
 		}
 		info := PictureInfo{FileInZip: resolveRel(sheetRelsPath(sheetFile), rel.Target)}
 		info.Name = info.FileInZip[strings.LastIndex(info.FileInZip, "/")+1:]
-		out = append(out, info)
-	}
-	if len(out) > 0 {
-		return out
+		add(info)
 	}
 
-	// 形态 2：drawing 浮动图片
+	// 形态 3：drawing 浮动图片
 	var drawingPath string
 	for _, rel := range rels {
 		if strings.Contains(rel.Type, "drawing") {
@@ -376,11 +414,11 @@ func readPictures(fileMap map[string][]byte, sheetFile string) []PictureInfo {
 		}
 	}
 	if drawingPath == "" {
-		return nil
+		return out
 	}
 	ddata, ok := fileMap[drawingPath]
 	if !ok {
-		return nil
+		return out
 	}
 	dxml := string(ddata)
 	drels := readRelsMap(fileMap, sheetRelsPath(drawingPath))
@@ -422,7 +460,7 @@ func readPictures(fileMap map[string][]byte, sheetFile string) []PictureInfo {
 				info.HeightPx = cy / 9525
 			}
 		}
-		out = append(out, info)
+		add(info)
 	}
 	return out
 }

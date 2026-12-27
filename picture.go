@@ -2,8 +2,8 @@ package sheetcore
 
 // picture.go 提供图片插入能力：
 //   - AddPicture：浮动图片（drawing），可设置锚定单元格、像素偏移、缩放比例；
-//   - AddCellPicture：WPS 单元格内嵌图片（mc:AlternateContent / x14:picture），
-//     图片随单元格移动与缩放，贴合「嵌入单元格」语义。
+//   - AddCellPicture：WPS 单元格内嵌图片（_xlfn.DISPIMG + cellimages.xml 五部件链），
+//     图片随单元格移动与缩放，贴合「嵌入单元格」语义，详见 wps_media.go。
 //
 // 两种插入都只新增必要部件（media / drawing / rels 条目），并保留 worksheet 已有的
 // 其他 drawing、图片、形状、布局，不破坏原内容。
@@ -128,16 +128,12 @@ func addPictureBytes(filename, sheetRef string, data []byte, opts *PictureOption
 		// 新建 drawing
 		drawingNum := nextFreeNumber(fileMap, "xl/drawings/drawing", ".xml")
 		drawingFile = fmt.Sprintf("xl/drawings/drawing%d.xml", drawingNum)
-		// 分配 worksheet 关系 rId
-		wbRels := &Relationships{}
-		if err := getXMLFromMap(fileMap, "xl/_rels/workbook.xml.rels", wbRels); err == nil {
-			drawingRID = fmt.Sprintf("rId%d", getMaxRId(wbRels)+1)
-		} else {
-			drawingRID = "rId1"
-		}
+		// 分配 worksheet 关系 rId：必须基于**该工作表自身**的 rels，
+		// 误用 workbook.xml.rels 会与已有 table/comments/hyperlink 等 rId 撞号。
 		if sheetRels == nil {
 			sheetRels = &Relationships{XMLName: xmlNameRelationships()}
 		}
+		drawingRID = fmt.Sprintf("rId%d", getMaxRId(sheetRels)+1)
 		sheetRels.Relationship = append(sheetRels.Relationship, Relationship{
 			ID:     drawingRID,
 			Type:   "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing",
@@ -197,8 +193,8 @@ func addPictureBytes(filename, sheetRef string, data []byte, opts *PictureOption
 }
 
 // AddCellPicture 在 sheetRef 工作表的 cell（如 "A1"）插入 WPS「图片嵌入单元格」式图片。
-// 图片随单元格移动与缩放（x14:picture），同时保留标准 drawingML 回退（mc:Fallback），
-// 保证 Excel/WPS 均可识别。不破坏工作表其他内容。
+// 采用 WPS 原生 _xlfn.DISPIMG 公式 + xl/cellimages.xml 五部件链，图片随单元格移动与缩放，
+// 保证 WPS 中真实可见（Excel 亦兼容）。不破坏工作表其他内容。
 func AddCellPicture(filename, sheetRef, cell, picPath string) error {
 	data, err := os.ReadFile(picPath)
 	if err != nil {
@@ -213,10 +209,6 @@ func AddCellPictureFromBytes(filename, sheetRef, cell string, data []byte) error
 }
 
 func addCellPictureBytes(filename, sheetRef, cell string, data []byte) error {
-	col, row, err := parseCellRef(cell)
-	if err != nil {
-		return err
-	}
 	fileMap, err := readZipToMap(filename)
 	if err != nil {
 		return err
@@ -229,36 +221,9 @@ func addCellPictureBytes(filename, sheetRef, cell string, data []byte) error {
 	if err != nil {
 		return err
 	}
-
-	// 1) 媒体
-	mediaExt := imageExtFromData(data)
-	mediaPath := generateUniqueName(fileMap, "xl/media", "image", mediaExt)
-	fileMap[mediaPath] = data
-
-	// 2) worksheet rels：加 image 关系
-	sheetRelsFile := "xl/worksheets/_rels/" + path.Base(file) + ".rels"
-	sheetRels := loadRels(fileMap, sheetRelsFile)
-	if sheetRels == nil {
-		sheetRels = &Relationships{XMLName: xmlNameRelationships()}
+	if err := addCellPictureInMap(fileMap, file, cell, data); err != nil {
+		return err
 	}
-	imgRID := fmt.Sprintf("rId%d", getMaxRId(sheetRels)+1)
-	mediaRel, _ := zipPathRel("xl/worksheets", mediaPath)
-	sheetRels.Relationship = append(sheetRels.Relationship, Relationship{
-		ID:     imgRID,
-		Type:   "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
-		Target: mediaRel,
-	})
-	fileMap[sheetRelsFile] = serializeRelationships(sheetRels)
-
-	// 3) worksheet 插入 mc:AlternateContent 块（在 sheetData 之后、drawing 之前），
-	//    并确保命名空间（mc/x14/a/xdr）。
-	ws := string(fileMap[file])
-	alt := buildCellPictureAltContent(col, row, newRelIDFrom(imgRID))
-	ws = ensureWorksheetNamespaces(ws)
-	ws = ensureX14Namespace(ws)
-	ws = insertCellPictureBlock(ws, alt)
-	fileMap[file] = []byte(ws)
-
 	return writeMapToZip(filename, fileMap)
 }
 
@@ -292,28 +257,6 @@ func appendOneCellAnchor(dw string, col, row, colOffPx, rowOffPx, extCx, extCy i
 	return dw[:closeIdx] + anchor + dw[closeIdx:]
 }
 
-// buildCellPictureAltContent 构造 WPS 单元格内嵌图片的 mc:AlternateContent 块。
-func buildCellPictureAltContent(col, row int, rID relID) string {
-	return `<mc:AlternateContent>` +
-		`<mc:Choice Requires="x14">` +
-		`<x14:picture>` +
-		`<x14:pic>` +
-		`<x14:blip r:embed="` + string(rID) + `" />` +
-		`<x14:bodyPr />` +
-		`<x14:clientData fPrintsWithSheet="1" />` +
-		`</x14:pic>` +
-		`</x14:picture>` +
-		`</mc:Choice>` +
-		`<mc:Fallback>` +
-		`<xdr:pic>` +
-		`<xdr:nvPicPr><xdr:cNvPr id="1" name="Picture" descr="Cell Picture" /><xdr:cNvPicPr /></xdr:nvPicPr>` +
-		`<xdr:blipFill><a:blip r:embed="` + string(rID) + `" /><a:stretch><a:fillRect /></a:stretch></xdr:blipFill>` +
-		`<xdr:spPr><a:prstGeom prst="rect" /><a:xfrm><a:off x="0" y="0" /><a:ext cx="0" cy="0" /></a:xfrm></xdr:spPr>` +
-		`</xdr:pic>` +
-		`</mc:Fallback>` +
-		`</mc:AlternateContent>`
-}
-
 // insertDrawingRef 在 worksheet 中加入 <drawing r:id="rid"/>（放在 sheetData 之后）。
 func insertDrawingRef(ws, rid string) string {
 	// rid 由库内 insertRelationship 生成（形如 rIdN），非用户数据
@@ -326,43 +269,6 @@ func insertDrawingRef(ws, rid string) string {
 		return ws[:idx] + string(tag) + ws[idx:]
 	}
 	return ws + string(tag)
-}
-
-// insertCellPictureBlock 把 mc:AlternateContent 块插入 worksheet：sheetData 之后、drawing 之前。
-func insertCellPictureBlock(ws, block string) string {
-	// 优先放在 </sheetData> 之后
-	if idx := strings.LastIndex(ws, "</sheetData>"); idx != -1 {
-		insertAt := idx + len("</sheetData>")
-		// 若其后紧跟 <drawing>，则插入到 drawing 之前
-		rest := ws[insertAt:]
-		if d := strings.Index(rest, "<drawing"); d != -1 {
-			return ws[:insertAt] + block + rest[:d] + rest[d:]
-		}
-		return ws[:insertAt] + block + rest
-	}
-	if idx := strings.LastIndex(ws, "</worksheet>"); idx != -1 {
-		return ws[:idx] + block + ws[idx:]
-	}
-	return ws + block
-}
-
-// ensureX14Namespace 确保 worksheet 根声明 x14 命名空间前缀。
-func ensureX14Namespace(ws string) string {
-	if strings.Contains(ws, `xmlns:x14="`) {
-		return ws
-	}
-	start := strings.Index(ws, "<worksheet")
-	if start == -1 {
-		return ws
-	}
-	end := strings.Index(ws[start:], ">")
-	if end == -1 {
-		return ws
-	}
-	end += start
-	root := ws[:end+1]
-	root = strings.Replace(root, "<worksheet", `<worksheet xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"`, 1)
-	return root + ws[end+1:]
 }
 
 // ---------- 工具 ----------

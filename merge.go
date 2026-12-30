@@ -288,6 +288,8 @@ func mergeOneSheet(dstMap map[string][]byte, dstWB *Workbook, dstWBrels *Relatio
 	ctData = insertOverrideInContentTypes(ctData, "/"+cellImagesPart, ctCellImages)
 	dstMap["[Content_Types].xml"] = ctData
 
+	remapPivotTablesForSheet(dstMap, newSheetFile)
+
 	return pas, nil
 }
 

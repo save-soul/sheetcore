@@ -212,6 +212,10 @@ func copySheetInMap(fileMap map[string][]byte, sheetRef, newName string, opts ..
 	wbData = duplicatePrintArea(wbData, srcIndex, newSheetIndex, srcSheet.Name, newSheetName)
 	fileMap["xl/workbook.xml"] = wbData
 
+	// 透视表带工作簿级唯一约束（cacheId / <pivotCaches> 注册），
+	// 字节级搬运后必须重映射，否则副本与源表共用 cacheId 会让 Excel 判文件损坏。
+	remapPivotTablesForSheet(fileMap, newSheetFile)
+
 	return newSheetName, nil
 }
 
@@ -417,6 +421,8 @@ func copySheetAcrossMaps(srcMap, dstMap map[string][]byte, sheetRef, newName str
 	}
 	ctData = insertOverrideInContentTypes(ctData, "/"+cellImagesPart, ctCellImages)
 	dstMap["[Content_Types].xml"] = ctData
+
+	remapPivotTablesForSheet(dstMap, newSheetFile)
 
 	return finalName, nil
 }

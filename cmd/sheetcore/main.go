@@ -188,6 +188,16 @@ func main() {
 		runReplace(rest)
 	case "docprops":
 		runDocProps(rest)
+	case "recalculate":
+		runRecalculate(rest)
+	case "chartsvg":
+		runChartSVG(rest)
+	case "chartsheet":
+		runChartsheet(rest)
+	case "pivot":
+		runPivot(rest)
+	case "devmode":
+		runDevMode(rest)
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -235,6 +245,11 @@ func printUsage() {
   sheetcore groupcols   <文件.xlsx> <表> <起列> <止列> <级别>
   sheetcore replace     <文件.xlsx> <表> <旧文本> <新文本>
   sheetcore docprops    <文件.xlsx> [--title T] [--author A] [--subject S]
+  sheetcore recalculate <文件.xlsx> [--sheet 表]                 显式公式重算并回写缓存
+  sheetcore chartsvg    <文件.xlsx> <图表序号(1基)> [输出.svg]    导出静态 SVG 预览
+  sheetcore chartsheet  <文件.xlsx> <名称> [--type 类型 --values 引用 --title 标题]
+  sheetcore pivot       <文件.xlsx> --source-sheet 表 --source-ref A1:C10 --data 字段 [--rows 字段 --cols 字段]
+  sheetcore devmode     <文件.xlsx> <表> [--device 名 --orientation 1|2 --copies N --paper N]
 
 copy flags:    --name 指定新表名  --independent 独立媒体副本  --suffix 后缀(默认 _copy)
 merge flags:   --suffix 冲突后缀(默认 _merge)

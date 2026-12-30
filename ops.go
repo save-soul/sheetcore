@@ -81,7 +81,13 @@ func resolveWorksheetFile(fileMap map[string][]byte, rid string) (string, error)
 		return "", fmt.Errorf("解析 workbook.xml.rels 失败：%w", err)
 	}
 	for _, rel := range rels.Relationship {
-		if rel.ID == rid && rel.Type == worksheetRelType {
+		if rel.ID != rid {
+			continue
+		}
+		if rel.Type == chartsheetRelType {
+			return "", fmt.Errorf("RID=%q 指向的是图表工作表（chartsheet），不是普通工作表；请用 IsChartsheet 判断", rid)
+		}
+		if rel.Type == worksheetRelType {
 			file := resolveTarget("xl", rel.Target)
 			if !fileExistsInMap(fileMap, file) {
 				return "", fmt.Errorf("工作表关系 %q 指向的文件 %q 不存在于压缩包内", rid, file)

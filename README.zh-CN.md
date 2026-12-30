@@ -2,6 +2,8 @@
 
 > 🌐 English version / 英文文档: [README.md](README.md)
 
+> ⚠️ **重要声明**：本库由 **AI 编写**。项目已做若干自动化测试（单元测试、OOXML 结构回归、与 openpyxl 的差分对照、双语言逐格对照等），但测试覆盖仍有限，不能替代针对真实业务数据的验证。**请充分测试后再使用，不建议直接用于生产环境。**
+
 纯 Go 的 Excel（`.xlsx`）工具库，目标是在不依赖 Microsoft Excel / WPS 的前提下，
 覆盖工作表复制、跨工作簿合并、读写、样式、行列、图表等常见场景。
 
@@ -863,14 +865,46 @@ go test -run TestDiff ./...        # 约 2.5 分钟
 | write_only 流式写 | ✅ 逐行追加输出，内存不随数据量增长 | `NewStreamWriter` / `StreamSheet.Append` |
 | 打印机设置二进制 | ✅ 读取/写入/搬运保真，改页面设置不丢 `r:id` | `GetPrinterSettings` / `SetPrinterSettings` |
 
-仍缺失（优先级低，openpyxl 自身支持也有限）：
+原先列出的短板已**全部补齐**（详见下节「扩展能力」）：
 
-| 缺失能力 | 说明 |
-| --- | --- |
-| 数据透视表 | 完全不支持（openpyxl 也只支持有限读写定义） |
-| 图表工作表 Chartsheet | 不支持（图表只能嵌在普通工作表里） |
-| 打印机设置二进制的**生成** | 本库能读、能搬、能写回，但无法**合成** DEVMODE（它编码的是具体打印机驱动的能力集）。这与 openpyxl 一致 |
-| 图表高级特性 | 数据表/趋势线/双轴/组合图未开放 |
+| 能力 | 状态 | API |
+| --- | --- | --- |
+| 数据透视表 | ✅ 定义读取 / 基础创建 / 跨簿搬运时 cacheId 重映射 | `AddPivotTable` / `GetPivotTables` |
+| 图表工作表 Chartsheet | ✅ 独立 chartsheet 部件链 | `AddChartsheet` / `IsChartsheet` |
+| 打印机设置二进制的**生成** | ✅ 合成最小 DEVMODE（驱动私有段仍需系统抓取） | `NewPrinterSettings` / `CreatePrinterSettings` |
+| 图表高级特性 | ✅ 双轴 / 组合图 / 趋势线 / 数据表 | `ChartOptions.Plots` / `.DataTable` / `ChartSeries.Trendline` |
+| 公式重算 | ✅ 显式 `Recalculate()`，确定性函数子集并回写 `<v>` | `Recalculate` / `RecalculateSheet` |
+| 图表可视化 | ✅ 静态 SVG 预览（零依赖） | `ExportChartSVG` / `ChartParts` |
+
+### 扩展能力（公式重算 / 透视表 / 图表 / DEVMODE / SVG）
+
+**公式重算**（`Recalculate`、`(*Book).Recalculate`、`RecalculateSheet`）是**显式调用、确定性函数子集**求值器：
+解析 `<f>` 为 AST → 依赖图（递归求值 + 循环引用检测）→ 覆盖范围 / 错误传播 → 写回 `<v>` 与 `t` 属性。
+内置 50+ 常用函数（聚合、数学、逻辑、文本、条件统计、查找），`IF`/`IFERROR` 短路求值。
+遇到不支持的函数、命名区域、循环引用时**保留原缓存值不覆盖**，并在 `RecalcReport` 中报告
+`Formulas / Rewritten / Skipped / Unsupported / Circular / Errors`。
+它不是 Excel 全语义引擎：易失函数（RAND/NOW/TODAY/OFFSET/INDIRECT）、外部链接、动态数组、
+迭代计算不在范围内 —— 这类需求仍应交给 Excel / LibreOffice。
+
+**图表高级特性**：`ChartOptions.Plots` 声明多个图表组即组合图，`ChartSeries.Secondary` /
+`ChartPlot.Secondary` 使用次坐标轴（axId 3/4），`ChartSeries.Trendline` 写 `<c:trendline>`，
+`ChartOptions.DataTable` 写 `<c:dTable>`。单组且无高级特性时输出与旧版字节一致。
+
+**图表工作表**：`AddChartsheet` 生成 `xl/chartsheets/sheetN.xml` + drawing + chart 三层部件链，
+并注册 `workbook.xml.rels`、`<sheets>` 与 `[Content_Types].xml`。注意 CT_Sheet **没有 type 属性**，
+chartsheet 由关系的 Type 区分。`IsChartsheet` 可判定；对 chartsheet 调用 `Sheet()` 会给出明确错误。
+
+**数据透视表**：`AddPivotTable` 生成 `pivotTable` + `pivotCacheDefinition` + `pivotCacheRecords`
+完整定义链并按 cacheId 注册到 `<pivotCaches>`；`GetPivotTables` 读出行/列/值/页字段与聚合方式。
+复制/合并含透视表的工作表时 `remapPivotTablesForSheet` 自动重分配 cacheId、补 Content_Types，
+避免副本与源表共用 cacheId 导致 Excel 判文件损坏。**结果单元格仍由 Excel/WPS 打开时刷新**。
+
+**DEVMODE 合成**：`NewPrinterSettings` 合成 `dmDriverExtra=0` 的最小 DEVMODEW（220 字节公共结构
++ 4 字节长度前缀），可设方向/纸张/份数/缩放/双面等。驱动私有段无法离线构造，需要完整 blob 时
+由系统驱动生成后用 `GetPrinterSettings`/`SetPrinterSettings` 搬运。
+
+**SVG 可视化**：`ExportChartSVG` 从 chart 部件读取系列引用、取工作表缓存值，输出静态 SVG
+（柱/条/折线/面积/饼/散点/气泡/雷达）。渲染**不改动文件**，交互式图表仍属前端显示层。
 
 **本库的优势方向**（openpyxl 做不到或很难做）：
 - `CopySheet` / `MergeWorkbook` 保留版式、图片、图表、批注、条件格式、打印设置

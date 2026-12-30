@@ -68,6 +68,32 @@ type ChartSeries struct {
 	Values string
 	// BubbleSize 气泡大小引用（仅气泡图，形如 "Sheet1!$C$2:$C$7"）
 	BubbleSize string
+	// Secondary 该系列绘制在次坐标轴上。与 Combinations/Plots 共同实现双轴与组合图。
+	Secondary bool
+	// Trendline 该系列的趋势线（可选）。由 Excel 打开时自行拟合，本库只写定义、不做计算。
+	Trendline *TrendlineOptions
+}
+
+// TrendlineOptions 是趋势线定义。Type 取 OOXML 的 ST_TrendlineType 成员。
+type TrendlineOptions struct {
+	// Type: linear / exponential / logarithmic / polynomial / power / movingAverage
+	Type string
+	// Order 多项式阶数（Type=polynomial，2-6），Period 移动平均周期（Type=movingAverage）
+	Order  int
+	Period int
+	// DispEquation / DispRSqr 是否在图表上显示方程与 R²
+	DispEquation bool
+	DispRSqr     bool
+}
+
+// ChartPlot 是 plotArea 内的一个图表组。多个 ChartPlot 即组合图；
+// Secondary=true 的组使用次坐标轴组（axId 3/4），实现双轴。
+type ChartPlot struct {
+	Type      ChartType
+	BarDir    string
+	Grouping  string
+	Series    []ChartSeries
+	Secondary bool
 }
 
 // ChartOptions 是图表选项。
@@ -91,6 +117,12 @@ type ChartOptions struct {
 	ShowLegend *bool
 	// LegendPos 图例位置："r"/"l"/"t"/"b"/"tr"，默认 "r"
 	LegendPos string
+	// Plots 显式声明 plotArea 内的图表组。为空时由 Type + Series 自动生成单组
+	// （若 Series 中存在 Secondary=true，则自动拆成主/次两组，即双轴）。
+	// 组合图示例：一个 ChartBar 组 + 一个 ChartLine 组，且后者 Secondary=true。
+	Plots []ChartPlot
+	// DataTable 是否在图表下方显示数据表（<c:dTable>）
+	DataTable bool
 }
 
 // AddChart 在 sheetRef 的 opts.Anchor 位置创建图表。
@@ -259,16 +291,27 @@ func validateChartOptions(opts *ChartOptions) error {
 	if newCellRef(opts.Anchor) == "" {
 		return fmt.Errorf("无效的锚点单元格: %q", opts.Anchor)
 	}
-	if len(opts.Series) == 0 {
-		return fmt.Errorf("至少需要一个数据系列")
+	// 系列校验覆盖显式 Plots 与传统 Series 两条路径。
+	plots := normalizeChartPlots(*opts)
+	total := 0
+	for _, p := range plots {
+		for _, se := range p.series {
+			total++
+			if se.Values == "" {
+				return fmt.Errorf("第 %d 个系列缺少 Values（数值引用，如 Sheet1!$B$2:$B$7）", total)
+			}
+			if se.Name == "" && se.NameRef == "" {
+				return fmt.Errorf("第 %d 个系列缺少名称（给 Name 或 NameRef 其一）", total)
+			}
+			if se.Trendline != nil {
+				if err := validateTrendline(se.Trendline); err != nil {
+					return fmt.Errorf("第 %d 个系列的趋势线非法：%w", total, err)
+				}
+			}
+		}
 	}
-	for i, se := range opts.Series {
-		if se.Values == "" {
-			return fmt.Errorf("第 %d 个系列缺少 Values（数值引用，如 Sheet1!$B$2:$B$7）", i+1)
-		}
-		if se.Name == "" && se.NameRef == "" {
-			return fmt.Errorf("第 %d 个系列缺少名称（给 Name 或 NameRef 其一）", i+1)
-		}
+	if total == 0 {
+		return fmt.Errorf("至少需要一个数据系列")
 	}
 	if opts.LegendPos == "" {
 		opts.LegendPos = "r"
@@ -358,7 +401,229 @@ func insertChartAnchor(drawing string, rID relID, opts ChartOptions, idx int) st
 	return drawing + anchor
 }
 
+// ---------- 高级图表特性：组合图 / 双轴 / 趋势线 / 数据表 ----------
+
+// trendlineTypes 把用户友好的类型名映射到 OOXML ST_TrendlineType 取值。
+var trendlineTypes = map[string]string{
+	"linear": "linear", "exponential": "exp", "logarithmic": "log",
+	"polynomial": "poly", "power": "power", "movingAverage": "movingAvg",
+	// 也接受 OOXML 简写，便于与规范对照
+	"exp": "exp", "log": "log", "poly": "poly", "movingAvg": "movingAvg",
+}
+
+func validateTrendline(t *TrendlineOptions) error {
+	if t.Type == "" {
+		t.Type = "linear"
+	}
+	if trendlineTypes[t.Type] == "" {
+		return fmt.Errorf("不支持的趋势线类型 %q（linear / exponential / logarithmic / polynomial / power / movingAverage）", t.Type)
+	}
+	if t.Type == "polynomial" || t.Type == "poly" {
+		if t.Order < 2 {
+			t.Order = 2
+		}
+		if t.Order > 6 {
+			return fmt.Errorf("多项式趋势线阶数须在 2-6 之间，得到 %d", t.Order)
+		}
+	}
+	if t.Type == "movingAverage" || t.Type == "movingAvg" {
+		if t.Period < 2 {
+			t.Period = 2
+		}
+	}
+	return nil
+}
+
+// chartPlot 是 normalizeChartPlots 归一化后的内部图表组。
+type chartPlot struct {
+	typ       ChartType
+	barDir    string
+	grouping  string
+	series    []ChartSeries
+	secondary bool
+}
+
+// normalizeChartPlots 把 ChartOptions 的两种写法统一为图表组列表：
+//   - 显式 Plots：组合图，每组可有自己的类型/方向/分组/坐标轴；
+//   - 传统 Series：单组；其中 Secondary=true 的系列自动拆到次坐标轴组（双轴）。
+//
+// 这样现有 API 完全兼容，高级特性是可叠加的增量。
+func normalizeChartPlots(opts ChartOptions) []chartPlot {
+	defaultGrouping := func(typ ChartType) string {
+		if typ == ChartBar || typ == ChartBar3D {
+			return "clustered"
+		}
+		if chartTypeNeedsGrouping[typ] {
+			return "standard"
+		}
+		return ""
+	}
+	if len(opts.Plots) > 0 {
+		out := make([]chartPlot, 0, len(opts.Plots))
+		for _, p := range opts.Plots {
+			typ := p.Type
+			if typ == "" {
+				typ = opts.Type
+			}
+			bd := p.BarDir
+			if bd == "" {
+				bd = opts.BarDir
+			}
+			g := p.Grouping
+			if g == "" {
+				g = opts.Grouping
+			}
+			if chartTypeNeedsGrouping[typ] && g == "" {
+				g = defaultGrouping(typ)
+			}
+			out = append(out, chartPlot{typ: typ, barDir: bd, grouping: g,
+				series: p.Series, secondary: p.Secondary})
+		}
+		return out
+	}
+	var primary, secondary []ChartSeries
+	for _, se := range opts.Series {
+		if se.Secondary {
+			secondary = append(secondary, se)
+		} else {
+			primary = append(primary, se)
+		}
+	}
+	var out []chartPlot
+	if len(primary) > 0 {
+		out = append(out, chartPlot{typ: opts.Type, barDir: opts.BarDir,
+			grouping: opts.Grouping, series: primary})
+	}
+	if len(secondary) > 0 {
+		out = append(out, chartPlot{typ: opts.Type, barDir: opts.BarDir,
+			grouping: opts.Grouping, series: secondary, secondary: true})
+	}
+	return out
+}
+
+// buildTrendline 输出 CT_Trendline。它在 CT_*Ser 中位于 cat/val 之前，
+// 顺序写错会让 Excel 判定图表无效。
+func buildTrendline(t *TrendlineOptions) string {
+	if t == nil {
+		return ""
+	}
+	typ := trendlineTypes[t.Type]
+	if typ == "" {
+		typ = "linear"
+	}
+	var b strings.Builder
+	b.WriteString(`<c:trendline><c:name/><c:spPr><a:ln w="19050"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></c:spPr>`)
+	b.WriteString(`<c:trendlineType val="` + typ + `"/>`)
+	if typ == "poly" {
+		b.WriteString(`<c:order val="` + strconv.Itoa(t.Order) + `"/>`)
+	}
+	if typ == "movingAvg" {
+		b.WriteString(`<c:period val="` + strconv.Itoa(t.Period) + `"/>`)
+	}
+	if t.DispEquation {
+		b.WriteString(`<c:dispEq val="1"/>`)
+	}
+	if t.DispRSqr {
+		b.WriteString(`<c:dispRSqr val="1"/>`)
+	}
+	b.WriteString(`</c:trendline>`)
+	return b.String()
+}
+
+// buildChartGroup 输出一个 CT_*Chart 元素。
+func buildChartGroup(p chartPlot, axIDs bool, index *int) string {
+	var b strings.Builder
+	b.WriteString(`<c:` + string(p.typ) + `>`)
+	if p.typ == ChartBar || p.typ == ChartBar3D {
+		b.WriteString(`<c:barDir val="` + safeAttr(p.barDir) + `"/>`)
+	}
+	if chartTypeNeedsGrouping[p.typ] && p.grouping != "" {
+		b.WriteString(`<c:grouping val="` + safeAttr(p.grouping) + `"/>`)
+	}
+	if p.typ == ChartScatter || p.typ == ChartBubble {
+		b.WriteString(`<c:varyColors val="0"/>`)
+	}
+	if p.typ == ChartScatter {
+		b.WriteString(`<c:scatterStyle val="lineMarker"/>`)
+	}
+	if p.typ == ChartBubble {
+		b.WriteString(`<c:bubbleScale val="100"/>`)
+	}
+	for _, se := range p.series {
+		i := *index
+		*index = i + 1
+		b.WriteString(`<c:ser>`)
+		b.WriteString(`<c:idx val="` + strconv.Itoa(i) + `"/>`)
+		b.WriteString(`<c:order val="` + strconv.Itoa(i) + `"/>`)
+		if se.NameRef != "" {
+			b.WriteString(`<c:tx><c:strRef><c:f>` + safeText(se.NameRef) +
+				`</c:f></c:strRef></c:tx>`)
+		} else if se.Name != "" {
+			b.WriteString(`<c:tx><c:v>` + safeText(se.Name) + `</c:v></c:tx>`)
+		}
+		// trendline 必须早于 cat/val（见 CT_BarSer / CT_LineSer / CT_ScatterSer 的元素顺序）
+		b.WriteString(buildTrendline(se.Trendline))
+		if p.typ == ChartScatter || p.typ == ChartBubble {
+			// 散点/气泡图必须用 xVal/yVal（CT_NumDataSource），而非分类图的 cat/val。
+			if se.Categories != "" {
+				b.WriteString(`<c:xVal><c:numRef><c:f>` + safeText(se.Categories) +
+					`</c:f></c:numRef></c:xVal>`)
+			}
+			b.WriteString(`<c:yVal><c:numRef><c:f>` + safeText(se.Values) +
+				`</c:f></c:numRef></c:yVal>`)
+			if p.typ == ChartBubble && se.BubbleSize != "" {
+				b.WriteString(`<c:bubbleSize><c:numRef><c:f>` + safeText(se.BubbleSize) +
+					`</c:f></c:numRef></c:bubbleSize>`)
+			}
+		} else {
+			if se.Categories != "" {
+				b.WriteString(`<c:cat><c:strRef><c:f>` + safeText(se.Categories) +
+					`</c:f></c:strRef></c:cat>`)
+			}
+			b.WriteString(`<c:val><c:numRef><c:f>` + safeText(se.Values) +
+				`</c:f></c:numRef></c:val>`)
+		}
+		b.WriteString(`</c:ser>`)
+	}
+	if axIDs {
+		catID, valID := 1, 2
+		if p.secondary {
+			catID, valID = 3, 4
+		}
+		b.WriteString(`<c:axId val="` + strconv.Itoa(catID) + `"/>`)
+		b.WriteString(`<c:axId val="` + strconv.Itoa(valID) + `"/>`)
+	}
+	b.WriteString(`</c:` + string(p.typ) + `>`)
+	return b.String()
+}
+
+// buildChartAxes 输出 CT_PlotArea 的坐标轴定义。主组用 axId 1/2，次组用 3/4；
+// 次分类轴 delete=1（Excel 组合图的惯例），次数值轴 axPos=r 且 crosses=max。
+func buildChartAxes(secondary bool) string {
+	axis := func(id, crossID int, tag, pos, crosses, del string) string {
+		return `<c:` + tag + `>` +
+			`<c:axId val="` + strconv.Itoa(id) + `"/>` +
+			`<c:scaling><c:orientation val="minMax"/></c:scaling>` +
+			`<c:delete val="` + del + `"/>` +
+			`<c:axPos val="` + pos + `"/>` +
+			`<c:crossAx val="` + strconv.Itoa(crossID) + `"/>` +
+			`<c:crosses val="` + crosses + `"/>` +
+			`</c:` + tag + `>`
+	}
+	var b strings.Builder
+	b.WriteString(axis(1, 2, "catAx", "b", "autoZero", "0"))
+	b.WriteString(axis(2, 1, "valAx", "l", "autoZero", "0"))
+	if secondary {
+		b.WriteString(axis(3, 4, "catAx", "b", "autoZero", "1"))
+		b.WriteString(axis(4, 3, "valAx", "r", "max", "0"))
+	}
+	return b.String()
+}
+
 // buildChartXML 生成 chart 部件内容。
+//
+// 单组且无次轴/数据表时，输出与此前版本字节一致（向后兼容现有差分测试）；
+// 只有启用高级特性才追加 axId 与坐标轴定义。
 func buildChartXML(opts ChartOptions) string {
 	var b strings.Builder
 	b.WriteString(xmlDecl)
@@ -366,7 +631,6 @@ func buildChartXML(opts ChartOptions) string {
 	b.WriteString(`xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" `)
 	b.WriteString(`xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`)
 
-	// 标题
 	if opts.Title != "" {
 		b.WriteString(`<c:chart><c:title><c:tx><c:rich>`)
 		b.WriteString(`<a:bodyPr/><a:p><a:r><a:t>` + safeText(opts.Title) + `</a:t></a:r></a:p>`)
@@ -375,7 +639,6 @@ func buildChartXML(opts ChartOptions) string {
 		b.WriteString(`<c:chart><c:autoTitleDeleted val="1"/>`)
 	}
 
-	// 图例
 	showLegend := true
 	if opts.ShowLegend != nil {
 		showLegend = *opts.ShowLegend
@@ -385,70 +648,27 @@ func buildChartXML(opts ChartOptions) string {
 			`"/><c:overlay val="0"/></c:legend>`)
 	}
 
+	plots := normalizeChartPlots(opts)
+	secondary := false
+	for _, p := range plots {
+		if p.secondary {
+			secondary = true
+		}
+	}
+	advanced := secondary || len(plots) > 1 || opts.DataTable
+
 	b.WriteString(`<c:plotArea><c:layout/>`)
-	b.WriteString(`<c:` + string(opts.Type) + `>`)
-
-	// 方向与分组（部分类型需要）
-	if opts.Type == ChartBar || opts.Type == ChartBar3D {
-		b.WriteString(`<c:barDir val="` + safeAttr(opts.BarDir) + `"/>`)
+	seriesIndex := 0
+	for _, p := range plots {
+		b.WriteString(buildChartGroup(p, advanced, &seriesIndex))
 	}
-	if chartTypeNeedsGrouping[opts.Type] {
-		g := opts.Grouping
-		if g == "standard" {
-			g = "standard"
-		}
-		b.WriteString(`<c:grouping val="` + safeAttr(g) + `"/>`)
+	if advanced {
+		b.WriteString(buildChartAxes(secondary))
 	}
-	if opts.Type == ChartScatter || opts.Type == ChartBubble {
-		b.WriteString(`<c:varyColors val="0"/>`)
+	if opts.DataTable {
+		b.WriteString(`<c:dTable><c:showHorzBorder val="1"/><c:showVertBorder val="1"/>` +
+			`<c:showOutline val="1"/><c:showKeys val="1"/></c:dTable>`)
 	}
-	if opts.Type == ChartScatter {
-		b.WriteString(`<c:scatterStyle val="lineMarker"/>`)
-	}
-	if opts.Type == ChartBubble {
-		b.WriteString(`<c:bubbleScale val="100"/>`)
-	}
-
-	// 系列
-	for i, se := range opts.Series {
-		b.WriteString(`<c:ser>`)
-		b.WriteString(`<c:idx val="` + strconv.Itoa(i) + `"/>`)
-		b.WriteString(`<c:order val="` + strconv.Itoa(i) + `"/>`)
-		// 名称
-		if se.NameRef != "" {
-			b.WriteString(`<c:tx><c:strRef><c:f>` + safeText(se.NameRef) +
-				`</c:f></c:strRef></c:tx>`)
-		} else if se.Name != "" {
-			b.WriteString(`<c:tx><c:v>` + safeText(se.Name) + `</c:v></c:tx>`)
-		}
-		if opts.Type == ChartScatter || opts.Type == ChartBubble {
-			// 散点/气泡图的序列必须用 <c:xVal>/<c:yVal>（CT_NumDataSource），
-			// 而不是分类图的 <c:cat>/<c:val>；否则 Excel 判定图表无效。
-			if se.Categories != "" {
-				b.WriteString(`<c:xVal><c:numRef><c:f>` + safeText(se.Categories) +
-					`</c:f></c:numRef></c:xVal>`)
-			}
-			if se.Values != "" {
-				b.WriteString(`<c:yVal><c:numRef><c:f>` + safeText(se.Values) +
-					`</c:f></c:numRef></c:yVal>`)
-			}
-			if opts.Type == ChartBubble && se.BubbleSize != "" {
-				b.WriteString(`<c:bubbleSize><c:numRef><c:f>` + safeText(se.BubbleSize) +
-					`</c:f></c:numRef></c:bubbleSize>`)
-			}
-		} else {
-			// 分类轴
-			if se.Categories != "" {
-				b.WriteString(`<c:cat><c:strRef><c:f>` + safeText(se.Categories) +
-					`</c:f></c:strRef></c:cat>`)
-			}
-			// 数值轴
-			b.WriteString(`<c:val><c:numRef><c:f>` + safeText(se.Values) +
-				`</c:f></c:numRef></c:val>`)
-		}
-		b.WriteString(`</c:ser>`)
-	}
-	b.WriteString(`</c:` + string(opts.Type) + `>`)
 	b.WriteString(`</c:plotArea>`)
 	b.WriteString(`<c:plotVisOnly val="1"/>`)
 	b.WriteString(`</c:chart>`)

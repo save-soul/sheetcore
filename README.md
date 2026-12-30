@@ -2,6 +2,8 @@
 
 > 🇨🇳 中文文档 / Chinese version: [README.zh-CN.md](README.zh-CN.md)
 
+> ⚠️ **Important notice**: This library was **written by AI**. It has been subjected to a set of automated tests (unit tests, OOXML structural regressions, differential comparisons against openpyxl, and cross-language cell-by-cell checks), but coverage remains limited and cannot replace validation against your real business data. **Test thoroughly before use; not recommended for production environments.**
+
 A pure-Go Excel (`.xlsx`) toolkit whose goal is to cover the common scenarios —
 worksheet copying, cross-workbook merging, read/write, styling, rows/columns, charts —
 **without** depending on Microsoft Excel / WPS.
@@ -1032,14 +1034,51 @@ The gaps listed earlier have now been **filled in one by one**:
 | write_only streaming write | ✅ appends row by row, memory doesn't grow with data | `NewStreamWriter` / `StreamSheet.Append` |
 | Printer-settings binary | ✅ read/write/transport, page-setup changes keep `r:id` | `GetPrinterSettings` / `SetPrinterSettings` |
 
-Still missing (low priority; openpyxl's own support is limited too):
+The previously listed gaps are now **all filled** (see "Extended capabilities" below):
 
-| Missing | Notes |
-| --- | --- |
-| Pivot tables | unsupported (openpyxl also only reads/writes definitions) |
-| Chartsheets | unsupported (charts must live in a normal worksheet) |
-| Synthesizing printer settings | this library can read, transport and write back the binary, but cannot **synthesize** a DEVMODE (it encodes a specific printer driver's capabilities). Same as openpyxl |
-| Advanced chart features | data tables / trendlines / secondary axis / combo charts not exposed |
+| Capability | Status | API |
+| --- | --- | --- |
+| Pivot tables | ✅ definition read / basic creation / cacheId remap on transport | `AddPivotTable` / `GetPivotTables` |
+| Chartsheets | ✅ standalone chartsheet part chain | `AddChartsheet` / `IsChartsheet` |
+| Synthesizing printer settings | ✅ minimal DEVMODE (driver-private data still needs the OS driver) | `NewPrinterSettings` / `CreatePrinterSettings` |
+| Advanced chart features | ✅ secondary axis / combo / trendline / data table | `ChartOptions.Plots` / `.DataTable` / `ChartSeries.Trendline` |
+| Formula recalculation | ✅ explicit `Recalculate()`, deterministic function subset, writes `<v>` back | `Recalculate` / `RecalculateSheet` |
+| Chart visualization | ✅ dependency-free static SVG | `ExportChartSVG` / `ChartParts` |
+
+### Extended capabilities
+
+**`Recalculate`** is an explicit, deterministic-subset evaluator: parses `<f>` into an AST,
+follows cell dependencies with cycle detection, propagates errors, and writes cached `<v>` values
+with the correct `t` attribute. 50+ common functions are built in. Unsupported functions, named
+ranges and circular references **leave the original cache untouched** and are reported through
+`RecalcReport` (`Formulas / Rewritten / Skipped / Unsupported / Circular / Errors`). It is *not* a
+full Excel engine: volatile functions, external links, dynamic arrays and iterative calculation
+still belong to Excel / LibreOffice.
+
+**Advanced charts**: `ChartOptions.Plots` declares several chart groups (combo charts);
+`ChartSeries.Secondary` / `ChartPlot.Secondary` use the secondary axis group (axId 3/4);
+`ChartSeries.Trendline` emits `<c:trendline>`; `ChartOptions.DataTable` emits `<c:dTable>`.
+A single group without advanced features produces byte-identical XML to earlier versions.
+
+**Chartsheets**: `AddChartsheet` creates the `chartsheet → drawing → chart` part chain and registers
+`workbook.xml.rels`, `<sheets>` and `[Content_Types].xml`. CT_Sheet has **no `type` attribute** — a
+chartsheet is identified by its relationship Type. `IsChartsheet` detects it; calling `Sheet()`
+on one returns a clear error.
+
+**Pivot tables**: `AddPivotTable` emits the full `pivotTable` + `pivotCacheDefinition` +
+`pivotCacheRecords` chain and registers the cacheId in `<pivotCaches>`; `GetPivotTables` reads row /
+column / data / page fields. When copying or merging sheets with pivot tables,
+`remapPivotTablesForSheet` reassigns cacheIds and fixes Content_Types. Result cells are still
+refreshed by Excel / WPS on open.
+
+**DEVMODE synthesis**: `NewPrinterSettings` builds a minimal DEVMODEW (220-byte public structure
+plus a 4-byte length prefix) with orientation / paper / copies / scale / duplex. Driver-private
+data cannot be constructed offline; fetch it from the OS driver and transport it with
+`GetPrinterSettings` / `SetPrinterSettings` when needed.
+
+**SVG export**: `ExportChartSVG` reads series references from the chart part, resolves cached
+worksheet values and emits a static SVG (bar / column / line / area / pie / scatter / bubble /
+radar). Rendering never modifies the file; interactive charts remain a front-end concern.
 
 ### Performance: write_only streaming write
 
